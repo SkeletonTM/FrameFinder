@@ -87,9 +87,9 @@
 ;;; T   = определять единицы листа автоматически (по DXF code 72 листа —
 ;;;       реальные единицы, которые использует драйвер: 0=дюймы→25.4, 1=мм→1.0);
 ;;; nil = использовать фиксированный *FF-PLOTDENOM* (ручной режим 1:1 / 1:25.4).
-;;; По умолчанию выключено — включается в FFSET. Безопасный fallback при
+;;; По умолчанию включено (авто) - переключается в FFSET. Fallback при
 ;;; неудаче чтения = текущий *FF-PLOTDENOM*.
-(setq *FF-PLOTAUTO* nil)
+(setq *FF-PLOTAUTO* T)
 
 ;;; --- Настройки прогрева плоттера (ff-warmup) ---
 ;;; Кол-во вызовов RefreshPlotDeviceInfo при инициализации устройства.
@@ -649,7 +649,7 @@
 ;; Если выходной PDF уже существует — спрашиваем (Перезаписать/Новое имя/Пропустить).
 (defun ff-plot (frames plotter style / adoc aplot alayouts made nm
                        cnt total done dwgdir fname outfile isfileplot err
-                       ans skip)
+                       ans skip cmd_ec bgp olderr *error*)
   (setq adoc (vla-get-activedocument (vlax-get-acad-object)))
   ;; кэшируем COM-объекты один раз (не дёргаем их в циклах)
   (setq aplot    (vla-get-plot adoc)
@@ -668,6 +668,20 @@
 
   ;; 2) печатаем каждый созданный лист (если есть)
   (setq total (length made) cnt 0 done 0)
+  ;; Сохранить настройки пользователя и временно отключить эхо команд
+  ;; и фоновую печать. В конце функции значения возвращаются,
+  ;; а при ошибке/Esc их возвращает локальный обработчик *error*.
+  (setq cmd_ec (getvar "CMDECHO")
+        bgp    (getvar "BACKGROUNDPLOT"))
+  (setq olderr *error*)
+  (defun *error* (msg)
+    (setvar "CMDECHO" cmd_ec)
+    (setvar "BACKGROUNDPLOT" bgp)
+    (setq *error* olderr)
+    (if (and msg (not (wcmatch (strcase msg) "*BREAK*,*CANCEL*,*QUIT*,*EXIT*,*ПРЕРВАНА*")))
+      (princ (strcat "\nFF: ошибка - " msg))
+    (princ))
+  )
   (setvar "CMDECHO" 0)
   (setvar "BACKGROUNDPLOT" 0)
   (foreach nm made
@@ -716,6 +730,10 @@
   (foreach nm made
     (vl-catch-all-apply
       '(lambda () (vla-delete (vla-item alayouts nm)))))
+
+  ;; вернуть пользовательские настройки (эхо, фоновая печать)
+  (setvar "CMDECHO" cmd_ec)
+  (setvar "BACKGROUNDPLOT" bgp)
 
   (setq *FF-STAT-DONE* done)   ; для summary (перезаписывает счётчик от make-layouts)
   (princ (strcat "\n>>> Готово. Напечатано рамок: " (itoa done)
@@ -1079,7 +1097,7 @@
   (write-line "      : popup_list { label = \"Стиль печати:\"; key = \"style\"; width = 40; }" f)
   (write-line "    }"                                                       f)
   (write-line "    spacer;"                                                 f)
-  (write-line "    : boxed_row { label = \"Действие\";"                     f)
+  (write-line "    : boxed_radio_row { label = \"Действие\";"               f)
   (write-line "      : radio_button { label = \"Печать рамок\";       key = \"a_plot\"; }" f)
   (write-line "      : radio_button { label = \"Создать листы\";       key = \"a_lay\"; }" f)
   (write-line "    }"                                                       f)
@@ -1271,12 +1289,12 @@
   (write-line "ffset_dialog : dialog {"                                     f)
   (write-line "  label = \"FrameFinder — настройки\";"                       f)
   (write-line "  : column {"                                                f)
-  (write-line "    : boxed_column { label = \"Масштаб печати листа (1:N)\";" f)
+  (write-line "    : boxed_radio_column { label = \"Масштаб печати листа (1:N)\";" f)
   (write-line "      : radio_button { label = \"Авто (по единицам листа)\"; key = \"dauto\"; }" f)
   (write-line "      : radio_button { label = \"1 : 25.4  (дюймовый драйвер)\"; key = \"d254\"; }" f)
   (write-line "      : radio_button { label = \"1 : 1     (метрический драйвер)\"; key = \"d1\"; }" f)
-  (write-line "      : edit_box { label = \"Другое значение N:\"; key = \"dcustom\"; edit_width = 10; }" f)
   (write-line "    }"                                                       f)
+  (write-line "    : edit_box { label = \"Другое значение N:\"; key = \"dcustom\"; edit_width = 10; }" f)
   (write-line "    spacer;"                                                 f)
   (write-line "    : edit_box { label = \"Устройство печати:\"; key = \"plotter\"; edit_width = 32; }" f)
   (write-line "    : edit_box { label = \"Стиль печати (пусто = без):\"; key = \"style\"; edit_width = 32; }" f)
