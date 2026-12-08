@@ -312,42 +312,134 @@
 (defun ff-has-any (s lst)
   (if (vl-some '(lambda (x) (vl-string-search x s)) lst) t nil))
 
-;; Точное совпадение токена формата (A4/A3/...) в имени носителя.
-;; Считаем совпадением, если в имени есть "A4" и сразу за ним НЕ цифра
-;; (чтобы "A4" не цеплялся к "A40" и т.п.).
-(defun ff-token-match (token s / p nextc)
-  (setq p (vl-string-search token s))
-  (if p
+;; Один ASCII-символ: буква или цифра?
+(defun ff-alnum-p (c / a)
+  (if (or (null c) (= c ""))
+    nil
     (progn
-      (setq nextc (substr s (+ p (strlen token) 1) 1))
-      ;; следующий символ не должен быть цифрой
-      (not (and (/= nextc "")
-                (>= (ascii nextc) 48) (<= (ascii nextc) 57))))
+      (setq a (ascii c))
+      (or (and (>= a 48) (<= a 57))
+          (and (>= a 65) (<= a 90))
+          (and (>= a 97) (<= a 122))))))
+
+;; Совпадение токена с границами с ДВУХ сторон. Проверяются все
+;; вхождения, а не только первое. "2A0" и "4A0" больше не совпадают с "A0";
+;; "A4x3" больше не совпадает с "A4"; "A10" - с "A1".
+(defun ff-token-match (token s / p tl sl prev next ok)
+  (setq tl (strlen token) sl (strlen s) p 0 ok nil)
+  (while (and (null ok) (setq p (vl-string-search token s p)))
+    (setq prev (if (> p 0) (substr s p 1) "")
+          next (if (< (+ p tl) sl) (substr s (+ p tl 1) 1) ""))
+    (if (and (not (ff-alnum-p prev))
+             (not (ff-alnum-p next)))
+      (setq ok t))
+    (setq p (+ p tl)))
+  ok)
+
+
+;; Десятичная запятая -> точка, но разделитель тысяч сохраняем:
+;;   "841,00"   -> "841.00"   (1-2 цифры после запятой)
+;;   "1,189.00" -> "1189.00"  (ровно 3 цифры -> разделитель тысяч, удаляем)
+;;   "8,5"      -> "8.5"
+(defun ff-normalize-commas (s / i n c j cnt out)
+  (setq i 1 n (strlen s) out "")
+  (while (<= i n)
+    (setq c (substr s i 1))
+    (if (= c ",")
+      (progn
+        (setq j (1+ i) cnt 0)
+        (while (and (<= j n)
+                    (>= (ascii (substr s j 1)) 48)
+                    (<= (ascii (substr s j 1)) 57))
+          (setq cnt (1+ cnt) j (1+ j)))
+        (cond
+          ((and (>= cnt 1) (<= cnt 2))
+           (setq out (strcat out ".")))
+          ((= cnt 3)
+           nil)                          ; разделитель тысяч: удалить
+          ((= cnt 0)
+           (setq out (strcat out " ")))  ; запятая-разделитель
+          (t
+           (setq out (strcat out ".")))))
+      (setq out (strcat out c)))
+    (setq i (1+ i)))
+  out)
+
+;; Все числа из строки по порядку. Точка допускается только один раз на
+;; токен, поэтому "841.00" - одно число, а не "841" и "00".
+(defun ff-nums (s / i n c tok out)
+  (setq i 1 n (strlen s) tok "" out nil)
+  (while (<= i n)
+    (setq c (substr s i 1))
+    (if (or (and (>= (ascii c) 48) (<= (ascii c) 57))
+            (and (= c ".")
+                 (/= tok "")
+                 (null (vl-string-search "." tok))))
+      (setq tok (strcat tok c))
+      (progn
+        (if (/= tok "") (setq out (cons (atof tok) out)))
+        (setq tok "")))
+    (setq i (1+ i)))
+  (if (/= tok "") (setq out (cons (atof tok) out)))
+  (reverse out))
+
+;; c - один из разделителей размеров x/X/х/Х?
+(defun ff-x-char-p (c)
+  (or (= c "x") (= c "X") (= c "х") (= c "Х")))
+
+;; Позиции x/X/х/Х, 1-based, по возрастанию.
+(defun ff-x-positions (s / i n c out)
+  (setq i 1 n (strlen s) out nil)
+  (while (<= i n)
+    (setq c (substr s i 1))
+    (if (ff-x-char-p c) (setq out (cons i out)))
+    (setq i (1+ i)))
+  (reverse out))
+
+;; Правдоподобный размер бумаги в мм. Отсекает хвосты версий/количества вида _v2.
+(defun ff-dim-p (v)
+  (and (numberp v) (>= v 10.0) (<= v 5000.0)))
+
+;; Пара вокруг x с позицией 1-based: последнее число до, первое после.
+(defun ff-pair-around-x (s pos / before after ln rn)
+  (setq before (if (> pos 1) (substr s 1 (1- pos)) "")
+        after  (if (< pos (strlen s)) (substr s (1+ pos)) ""))
+  (setq ln (ff-nums before)
+        rn (ff-nums after))
+  (if (and ln rn (ff-dim-p (last ln)) (ff-dim-p (car rn)))
+    (list (last ln) (car rn))
     nil))
 
-
-;; Размер носителя в мм из его имени. Поддерживает имена вида:
-;;   "ISO_A3_(420.00_x_297.00_MM)"  "ANSI_A_(8.50_x_11.00_Inches)"
-;;   "297x630"  "User_297_x_630"  и любые с двумя числами.
-;; Если есть скобки "(...)" — числа берём ИЗ них (там реальный размер).
-;; Дюймы (если в имени есть Inch) переводим в мм. Возвращает (w h) мм или nil.
-(defun ff-media-size (m / s p1 p2 inch nums num1 num2)
-  (setq s m)
+;; Физический размер носителя в мм. Содержимое скобок берём, только если в нём
+;; есть хотя бы два числа; иначе парсим всё имя. Пару размеров берём
+;; вокруг ПОСЛЕДНЕГО правдоподобного x/X/х/Х, поэтому "A0_841x1189_v2" даёт
+;; (841 1189), а не (1189 2). Если x нет, берём последние два
+;; правдоподобных числа. Дюймы переводим в мм.
+(defun ff-media-size (m / s p1 p2 inner inch nums n xs pair)
+  (setq s (ff-normalize-commas m))
   (setq inch (vl-string-search "INCH" (strcase s)))
-  ;; если есть скобки — берём содержимое скобок (там точный размер)
   (setq p1 (vl-string-search "(" s))
   (if p1
     (progn
-      (setq s (substr s (+ p1 2)))
-      (setq p2 (vl-string-search ")" s))
-      (if p2 (setq s (substr s 1 p2)))))
-  ;; оставить только цифры/точки, остальное -> пробелы, взять 2 числа
-  (setq nums (ff-parse-two-nums (ff-only-numbers s)))
-  (if nums
+      (setq inner (substr s (+ p1 2)))
+      (setq p2 (vl-string-search ")" inner))
+      (if p2 (setq inner (substr inner 1 p2)))
+      (if (>= (length (ff-nums inner)) 2) (setq s inner))))
+  (setq pair nil)
+  (setq xs (reverse (ff-x-positions s)))
+  (foreach p xs
+    (if (null pair) (setq pair (ff-pair-around-x s p))))
+  (if (null pair)
     (progn
-      (setq num1 (car nums) num2 (cadr nums))
-      (if inch (setq num1 (* num1 25.4) num2 (* num2 25.4)))
-      (list num1 num2))
+      (setq nums (ff-nums s))
+      (setq n (length nums))
+      (if (and (>= n 2)
+               (ff-dim-p (nth (- n 2) nums))
+               (ff-dim-p (nth (1- n) nums)))
+        (setq pair (list (nth (- n 2) nums) (nth (1- n) nums))))))
+  (if pair
+    (list (if inch (* (car pair) 25.4) (car pair))
+          (if inch (* (cadr pair) 25.4) (cadr pair)))
     nil))
 
 ;; Заменить все символы, кроме цифр и точки, на пробелы.
@@ -405,92 +497,107 @@
 )
 
 
-;; ПРАВИЛА:
-;;  - берём только ISO/DIN метрические форматы (мм), НЕ ANSI/ARCH/дюймы;
-;;  - для кратных форматов (A4x3 и т.п.) используем базовый A.. ;
-;;  - предпочитаем точное совпадение токена (A4/A3...) и нужную ориентацию.
+;; Базовые форматы: физический размер - жёсткий фильтр; совпадение токена -
+;; предпочтение. Кратные: точный размер по всему списку.
 ;; Возвращает имя носителя или nil (тогда формат бумаги не меняем).
-(defun ff-paper-for (fmtName mediaList orient / base cand metric pick fb
-                              ismult need needS needL sz mw mh ms ml
-                              bestFit bestArea area)
-  (setq base (substr fmtName 1 2))   ; "A4","A3","A2","A1","A0"
-  ;; кратный? имена в таблице используют строчную "x" (A4x3) — ищем в оригинале
-  (setq ismult (vl-string-search "x" fmtName))
+(defun ff-paper-for (fmtName mediaList orient / base ismult need needS needL
+                              sized unknown tokSized tokUnknown pool
+                              sz mw mh ms ml m pick fb metric)
+  (setq base (substr fmtName 1 2))
+  (setq ismult (or (vl-string-search "x" fmtName)
+                   (vl-string-search "X" fmtName)))
+  (setq need (ff-format-size fmtName))
+  (if (null need)
+    nil
+    (if ismult
+      ;; --- кратный формат: только точный размер, имя не важно ---
+      (progn
+        (setq needS (car need) needL (cadr need))
+        (setq pick nil)
+        (foreach m mediaList
+          (if (null pick)
+            (progn
+              (setq sz (ff-media-size m))
+              (if sz
+                (progn
+                  (setq mw (car sz) mh (cadr sz))
+                  (if (<= mw mh) (setq ms mw ml mh) (setq ms mh ml mw))
+                  (if (and (<= (abs (- ms needS)) *FF-PAPER-TOL-MM*)
+                           (<= (abs (- ml needL)) *FF-PAPER-TOL-MM*))
+                    (setq pick m)))))))
+        pick)
+      ;; --- базовый формат: сначала размер, токен - предпочтение ---
+      (progn
+        (setq needS (car need) needL (cadr need))
+        (setq sized nil unknown nil)
+        (foreach m mediaList
+          (setq sz (ff-media-size m))
+          (if sz
+            (progn
+              (setq mw (car sz) mh (cadr sz))
+              (if (<= mw mh) (setq ms mw ml mh) (setq ms mh ml mw))
+              (if (and (<= (abs (- ms needS)) *FF-PAPER-TOL-MM*)
+                       (<= (abs (- ml needL)) *FF-PAPER-TOL-MM*))
+                (setq sized (cons m sized))))
+            (setq unknown (cons m unknown))))
+        (setq sized (reverse sized)
+              unknown (reverse unknown))
 
-  ;; 1) только метрические ISO/DIN-носители, без дюймовых/ANSI/ARCH
-  (setq metric nil)
-  (foreach m mediaList
-    (if (and (not (ff-has-any (strcase m)
-                              '("ANSI" "ARCH" "LETTER"
-                                "LEGAL" "TABLOID" "JIS" "B0" "B1" "B2"
-                                "B3" "B4" "B5")))
-             (or (vl-string-search "ISO" (strcase m))
-                 (vl-string-search "DIN" (strcase m))
-                 (vl-string-search "MM"  (strcase m))))
-      (setq metric (cons m metric))))
-  (setq metric (reverse metric))
-  (if (null metric) (setq metric mediaList))   ; фолбэк, если ничего не нашли
+        ;; совпадение токена среди имён с верным размером
+        (setq tokSized nil)
+        (foreach m sized
+          (if (ff-token-match base (strcase m))
+            (setq tokSized (cons m tokSized))))
+        (setq tokSized (reverse tokSized))
 
-  ;; --- КРАТНЫЙ ФОРМАТ (A4x3, A3x4 ...) ---
-  ;; ищем носитель с ТОЧНЫМ соответствием размеру формата (1:1).
-  ;; ВАЖНО: перебираем ВЕСЬ список носителей (не только ISO/DIN/MM), потому
-  ;; что пользовательские форматы часто называются без этих слов
-  ;; (напр. "User_297x630"). Сравниваем по РАЗМЕРУ, а не по имени.
-  ;; Если точного носителя нет — возвращаем nil (выводится подсказка создать).
-  (if ismult
-    (progn
-      (setq need (ff-format-size fmtName))      ; (короткая длинная) мм
-      (if need
-        (progn
-          (setq needS (car need) needL (cadr need))
-          (setq pick nil)
-          (foreach m mediaList            ; <-- ВЕСЬ список, без фильтра по имени
-            (setq sz (ff-media-size m))
-            (if (and sz (null pick))
-              (progn
-                (setq mw (car sz) mh (cadr sz))
-                (if (<= mw mh) (setq ms mw ml mh) (setq ms mh ml mw))
-                ;; ТОЧНОЕ совпадение по обеим сторонам (допуск 2 мм на округление)
-                (if (and (<= (abs (- ms needS)) *FF-PAPER-TOL-MM*)
-                         (<= (abs (- ml needL)) *FF-PAPER-TOL-MM*))
-                  (setq pick m)))))
-        )
-      )
-      ;; для кратного: что нашли (точный носитель) или nil — и ВЫХОД,
-      ;; чтобы не подбирать базовый A4/A3.
-      pick
-    )
+        ;; совпадение токена среди имён с неразобранным размером (последний шанс)
+        (setq tokUnknown nil)
+        (foreach m unknown
+          (if (ff-token-match base (strcase m))
+            (setq tokUnknown (cons m tokUnknown))))
+        (setq tokUnknown (reverse tokUnknown))
 
-    ;; --- ОБЫЧНЫЙ ФОРМАТ (A4, A3, A2, A1, A0) ---
-    (progn
-      ;; 2) кандидаты с точным токеном базового формата (A4/A3/...)
-      (setq cand nil)
-      (foreach m metric
-        (if (ff-token-match base (strcase m)) (setq cand (cons m cand))))
-      (setq cand (reverse cand))
-      (if (null cand) (setq cand metric))
-      ;; 2.1) ПРИОРИТЕТ носителям БЕЗ ПОЛЕЙ (full bleed) — для рамок ГОСТ
-      ;;      нужна область печати = весь лист. ВАЖНО: "expand" — это НЕ
-      ;;      "без полей", а РАСШИРЕННЫЙ (печать выходит за край → съезд),
-      ;;      поэтому expand из приоритета ИСКЛЮЧАЕМ.
-      (setq fb nil)
-      (foreach m cand
-        (if (and (ff-has-any (strcase m) '("FULL" "BLEED" "БЕЗ ПОЛЕЙ"))
-                 (not (vl-string-search "EXPAND" (strcase m))))
-          (setq fb (cons m fb))))
-      (if fb (setq cand (reverse fb)))
-      ;; 3) среди кандидатов — предпочесть нужную ориентацию
-      (foreach m cand
-        (if (and (null pick)
-                 (cond
-                   ((and (= orient "L") (vl-string-search "andscape" m)) t)
-                   ((and (= orient "P") (vl-string-search "ortrait"  m)) t)))
-          (setq pick m)))
-      (if (null pick) (setq pick (car cand)))
-      pick
-    )
-  )
-)
+        ;; верный размер + токен -> верный размер -> неразобранный + токен -> nil
+        (setq pool
+          (cond (tokSized  tokSized)
+                (sized     sized)
+                (tokUnknown tokUnknown)
+                (t         nil)))
+
+        ;; приоритет 1: full bleed, не expand
+        (setq fb nil)
+        (foreach m pool
+          (if (and (ff-has-any (strcase m) '("FULL" "BLEED"))
+                   (not (vl-string-search "EXPAND" (strcase m))))
+            (setq fb (cons m fb))))
+        (setq fb (reverse fb))
+        (if fb (setq pool fb))
+
+        ;; приоритет 2: метрические имена, только мягко
+        (setq metric nil)
+        (foreach m pool
+          (if (and (not (ff-has-any (strcase m)
+                                    '("ANSI" "ARCH" "LETTER" "LEGAL"
+                                      "TABLOID" "JIS" "B0" "B1" "B2"
+                                      "B3" "B4" "B5")))
+                   (or (vl-string-search "ISO" (strcase m))
+                       (vl-string-search "DIN" (strcase m))
+                       (vl-string-search "MM"  (strcase m))))
+            (setq metric (cons m metric))))
+        (setq metric (reverse metric))
+        (if metric (setq pool metric))
+
+        ;; приоритет 3: ориентация, без учёта регистра
+        (setq pick nil)
+        (foreach m pool
+          (if (and (null pick)
+                   (or (and (= orient "L")
+                            (vl-string-search "LANDSCAPE" (strcase m)))
+                       (and (= orient "P")
+                            (vl-string-search "PORTRAIT" (strcase m)))))
+            (setq pick m)))
+        (if (null pick) (setq pick (car pool)))
+        pick))))
 
 ;;; ====================================================================
 ;;;  ПОИСК РАМОК
@@ -837,21 +944,35 @@
 ;; --- (4) Создание одного листа — оркестратор (1)+(2)+(3) ---
 ;; Возвращает имя успешно созданного листа или nil (при сбое/пропуске).
 ;; f — запись рамки; layName — заранее вычисленное уникальное имя.
+;; Как раньше, но базовый формат с непустым mediaList тоже пропускается,
+;; если подходящего носителя нет. При пустом mediaList старый fallback
+;; (бумага по умолчанию) сохранён; кратные по-прежнему пропускаются.
 (defun ff-create-one-layout (f layName layouts adoc plotter style mediaList
                              / x1 y1 x2 y2 fmt scl orient w h cx cy
-                               paper lay err)
+                               paper lay err need ismult)
   (setq x1 (nth 1 f) y1 (nth 2 f) x2 (nth 3 f) y2 (nth 4 f)
         fmt (nth 5 f) scl (nth 6 f) orient (nth 7 f))
   (setq w (- x2 x1) h (- y2 y1)
         cx (/ (+ x1 x2) 2.0) cy (/ (+ y1 y2) 2.0))
+  (setq ismult (or (vl-string-search "x" fmt)
+                   (vl-string-search "X" fmt)))
   (setq paper (ff-paper-for fmt mediaList orient))
-  ;; КРАТНЫЙ формат без точного носителя -> пропуск + подсказка
-  ;; "x" — строчная, т.к. имена кратных форматов в *FF-FORMATS* всегда
-  ;; строчные (A4x3, A1x3...), и fmt берётся именно из этой таблицы.
-  (if (and (vl-string-search "x" fmt) (null paper))
+  (if (and (null paper)
+           (or mediaList ismult))
     (progn
-      (ff-msg (strcat "\n   Рамка " fmt " — ПРОПУЩЕНА:"))
-      (ff-warn-need-custom fmt)
+      (if ismult
+        (progn
+          (ff-msg (strcat "\n   Рамка " fmt " - ПРОПУЩЕНА."))
+          (ff-warn-need-custom fmt))
+        (progn
+          (setq need (ff-format-size fmt))
+          (ff-msg
+            (strcat "\n   Рамка " fmt " - ПРОПУЩЕНА: нет подходящего носителя"
+                    (if need
+                      (strcat " " (rtos (car need) 2 0) "x"
+                              (rtos (cadr need) 2 0) " мм")
+                      "")
+                    "."))))
       (setq *FF-STAT-SKIP* (1+ *FF-STAT-SKIP*))
       nil)
     (progn
@@ -865,15 +986,14 @@
              (setq lay (vla-item layouts layName))
              (ff-setup-device   lay plotter paper orient style)
              (ff-create-viewport adoc layName cx cy w h scl)
-             ;; масштаб: авто (по реальным единицам листа) или фиксированный
              (ff-configure-plot lay
                (if *FF-PLOTAUTO* (ff-layout-denom layName) *FF-PLOTDENOM*)))))
       (if (vl-catch-all-error-p err)
         (progn
-          (ff-msg (strcat "\n   ! Лист " layName " — ошибка: "
+          (ff-msg (strcat "\n   ! Лист " layName " - ошибка: "
                           (vl-catch-all-error-message err) " (пропущен)"))
           nil)
-        layName))    ; успех -> вернуть имя
+        layName))
   )
 )
 
